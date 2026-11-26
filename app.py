@@ -1,5 +1,8 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
+import csv
+import html
 from docx import Document
 from docx.shared import Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -629,7 +632,7 @@ def _dp_to_date(val):
             continue
     return None
 
-def generate_dp_excel_in_memory(df_final):
+def generate_dp_excel_in_memory(df_final, excel_date_fmt="mm/dd/yyyy"):
     excel_buffer = io.BytesIO()
     df_export = df_final.reindex(columns=DP_COLS_ORDER).copy()
     for col in DP_COLS_ORDER:
@@ -663,7 +666,7 @@ def generate_dp_excel_in_memory(df_final):
                 if col_name in text_force_cols:
                     cell.number_format = '@'
                 elif col_name == "Deadline":
-                    cell.number_format = 'dd.mm.yyyy'
+                    cell.number_format = excel_date_fmt
                 if col_name in left_cols:
                     cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
                 else:
@@ -690,9 +693,9 @@ def generate_dp_excel_in_memory(df_final):
     excel_buffer.seek(0)
     return excel_buffer
 
-def generate_dp_tsv(df_final, date_fmt="%m/%d/%Y"):
+def _dp_extract_formatted_rows(df_final, date_fmt="%m/%d/%Y"):
     df_export = df_final.reindex(columns=DP_COLS_ORDER).copy()
-    lines = []
+    formatted_rows = []
     for _, row in df_export.iterrows():
         cells = []
         for col in DP_COLS_ORDER:
@@ -702,8 +705,119 @@ def generate_dp_tsv(df_final, date_fmt="%m/%d/%Y"):
                 cells.append(dt.strftime(date_fmt) if dt else _dp_clean_line(val))
             else:
                 cells.append(_dp_clean_line(val))
-        lines.append("\t".join(cells))
-    return "\n".join(lines)
+        formatted_rows.append(cells)
+    return formatted_rows
+
+def generate_dp_tsv(df_final, date_fmt="%m/%d/%Y"):
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter='\t', quotechar='"', quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
+    for cells in _dp_extract_formatted_rows(df_final, date_fmt=date_fmt):
+        writer.writerow(cells)
+    return buf.getvalue().rstrip('\n')
+
+def generate_dp_html_table(df_final, date_fmt="%m/%d/%Y"):
+    text_force_cols = {"EDRPOU", "Contact_Phone", "PO_Number"}
+    tr_list = []
+    for cells in _dp_extract_formatted_rows(df_final, date_fmt=date_fmt):
+        td_list = []
+        for col_name, cell_val in zip(DP_COLS_ORDER, cells):
+            escaped = html.escape(cell_val, quote=True)
+            if col_name in text_force_cols:
+                td_list.append(f"<td style=\"mso-number-format:'@';\">{escaped}</td>")
+            else:
+                td_list.append(f'<td>{escaped}</td>')
+        tr_list.append("<tr>" + "".join(td_list) + "</tr>")
+    return "<html><body><!--StartFragment--><table><tbody>" + "".join(tr_list) + "</tbody></table><!--EndFragment--></body></html>"
+
+def render_dp_copy_table_button(html_table, tsv_text, row_count):
+    html_js = json.dumps(html_table).replace("</", "<\\/")
+    tsv_js = json.dumps(tsv_text).replace("</", "<\\/")
+    component_html = f"""
+    <div style="font-family: 'Source Sans Pro', sans-serif; display: flex; flex-direction: column; gap: 8px;">
+        <button id="copyTableBtn" style="
+            width: 100%;
+            padding: 0.6rem 1rem;
+            font-size: 1rem;
+            font-weight: 600;
+            color: #ffffff;
+            background-color: #2e7d32;
+            border: 1px solid #1b5e20;
+            border-radius: 0.5rem;
+            cursor: pointer;
+        ">📋 Copy {row_count} rows as Table for Microsoft Lists</button>
+        <div id="copyStatus" style="font-size: 0.9rem; color: #9e9e9e; min-height: 1.2rem;"></div>
+        <div id="hiddenTableHost" style="position: fixed; left: -99999px; top: 0; opacity: 0; pointer-events: none;"></div>
+    </div>
+    <script>
+        const htmlPayload = {html_js};
+        const tsvPayload = {tsv_js};
+        const btn = document.getElementById("copyTableBtn");
+        const statusEl = document.getElementById("copyStatus");
+        const host = document.getElementById("hiddenTableHost");
+
+        function copyViaExecCommand() {{
+            host.innerHTML = htmlPayload;
+            const tableEl = host.querySelector("table");
+            if (!tableEl) return false;
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNode(tableEl);
+            sel.removeAllRanges();
+            sel.addRange(range);
+
+            let handled = false;
+            function onCopy(e) {{
+                if (e.clipboardData) {{
+                    e.clipboardData.setData("text/html", htmlPayload);
+                    e.clipboardData.setData("text/plain", tsvPayload);
+                    e.preventDefault();
+                    handled = true;
+                }}
+            }}
+            document.addEventListener("copy", onCopy);
+            let ok = false;
+            try {{
+                ok = document.execCommand("copy");
+            }} catch (err) {{
+                ok = false;
+            }} finally {{
+                document.removeEventListener("copy", onCopy);
+                sel.removeAllRanges();
+                host.innerHTML = "";
+            }}
+            return ok || handled;
+        }}
+
+        btn.addEventListener("click", async () => {{
+            statusEl.style.color = "#9e9e9e";
+            statusEl.textContent = "Копіювання...";
+            if (copyViaExecCommand()) {{
+                statusEl.style.color = "#4caf50";
+                statusEl.textContent = "✅ Скопійовано {row_count} рядків (HTML-таблиця + TSV). У Lists (Імпорт → Сітка) клікніть по EDRPOU → стрілка ← → Ctrl+V.";
+                return;
+            }}
+            try {{
+                if (navigator.clipboard && window.ClipboardItem) {{
+                    const item = new ClipboardItem({{
+                        "text/html": new Blob([htmlPayload], {{ type: "text/html" }}),
+                        "text/plain": new Blob([tsvPayload], {{ type: "text/plain" }})
+                    }});
+                    await navigator.clipboard.write([item]);
+                    statusEl.style.color = "#4caf50";
+                    statusEl.textContent = "✅ Скопійовано {row_count} рядків через Clipboard API. У Lists клікніть по EDRPOU → стрілка ← → Ctrl+V.";
+                    return;
+                }}
+            }} catch (err) {{
+                statusEl.style.color = "#ef5350";
+                statusEl.textContent = "⚠️ Браузер заблокував буфер обміну в iframe. Скористайтеся кнопкою Download Excel вище (дати вже у форматі SharePoint).";
+                return;
+            }}
+            statusEl.style.color = "#ef5350";
+            statusEl.textContent = "⚠️ Не вдалося скопіювати автоматично. Скористайтеся кнопкою Download Excel вище.";
+        }});
+    </script>
+    """
+    components.html(component_html, height=95)
 
 st.title("📦 WHO Warehouse Automation")
 
@@ -1000,7 +1114,7 @@ with tab3:
                     parse_dp_submitted = st.form_submit_button("🔄 Parse Matrix to Flat Table", use_container_width=True)
 
             if parse_dp_submitted:
-                for key in ['dp_parsed_df', 'dp_warnings', 'dp_skipped_zero', 'dp_ready', 'dp_excel_data', 'dp_tsv_data', 'dp_filename']:
+                for key in ['dp_parsed_df', 'dp_warnings', 'dp_skipped_zero', 'dp_ready', 'dp_excel_data', 'dp_tsv_data', 'dp_html_data', 'dp_filename']:
                     if key in st.session_state:
                         del st.session_state[key]
                 try:
@@ -1039,7 +1153,7 @@ with tab3:
                 }
             )
             tsv_date_option = st.selectbox(
-                "Date format for Grid View copy (TSV)",
+                "Date format for SharePoint Lists (Excel & Clipboard Copy)",
                 options=["MM/DD/YYYY (SharePoint US)", "DD.MM.YYYY (SharePoint UA)", "YYYY-MM-DD (ISO)"],
                 index=0
             )
@@ -1047,21 +1161,25 @@ with tab3:
 
         if export_dp_submitted:
             fmt_map = {
-                "MM/DD/YYYY (SharePoint US)": "%m/%d/%Y",
-                "DD.MM.YYYY (SharePoint UA)": "%d.%m.%Y",
-                "YYYY-MM-DD (ISO)": "%Y-%m-%d"
+                "MM/DD/YYYY (SharePoint US)": ("%m/%d/%Y", "mm/dd/yyyy"),
+                "DD.MM.YYYY (SharePoint UA)": ("%d.%m.%Y", "dd.mm.yyyy"),
+                "YYYY-MM-DD (ISO)": ("%Y-%m-%d", "yyyy-mm-dd")
             }
+            py_date_fmt, xl_date_fmt = fmt_map[tsv_date_option]
             clean_df = edited_dp_df.dropna(how="all").reset_index(drop=True)
-            excel_buf = generate_dp_excel_in_memory(clean_df)
-            tsv_str = generate_dp_tsv(clean_df, date_fmt=fmt_map[tsv_date_option])
+            excel_buf = generate_dp_excel_in_memory(clean_df, excel_date_fmt=xl_date_fmt)
+            tsv_str = generate_dp_tsv(clean_df, date_fmt=py_date_fmt)
+            html_str = generate_dp_html_table(clean_df, date_fmt=py_date_fmt)
 
             st.session_state['dp_parsed_df'] = clean_df
             st.session_state['dp_excel_data'] = excel_buf.getvalue()
             st.session_state['dp_tsv_data'] = tsv_str
+            st.session_state['dp_html_data'] = html_str
             st.session_state['dp_ready'] = True
 
     if st.session_state.get('dp_ready'):
-        st.success(f"Готово до імпорту! Рядків: {len(st.session_state['dp_parsed_df'])}.")
+        row_cnt = len(st.session_state['dp_parsed_df'])
+        st.success(f"Готово до імпорту! Рядків: {row_cnt}.")
         st.markdown("### 3. Export to Microsoft Lists")
         st.download_button(
             label="📊 Download Excel for Lists / Power Automate (.xlsx)",
@@ -1070,6 +1188,10 @@ with tab3:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
-        with st.expander("📋 Copy for Microsoft Lists Grid View (Подання «Імпорт»)", expanded=True):
-            st.caption("Порядок колонок відповідає поданню «Імпорт» (без заголовків). Натисніть іконку копіювання у правому верхньому куті блоку → у Microsoft Lists відкрийте подання «Імпорт» → «Редагувати в поданні сітки» → клікніть у порожню клітинку PO_Number → Ctrl+V.")
-            st.code(st.session_state['dp_tsv_data'], language=None)
+        with st.expander("📋 Copy as Table for Microsoft Lists Grid View (Подання «Імпорт»)", expanded=True):
+            st.caption("Копіює дані як HTML-таблицю (як у Excel) + екранований TSV. У Microsoft Lists: подання «Імпорт» → «Редагувати в поданні сітки» → клікніть по клітинці EDRPOU → натисніть стрілку ← (щоб виділити PO_Number без входу в текст) → Ctrl+V.")
+            render_dp_copy_table_button(
+                st.session_state.get('dp_html_data', ''),
+                st.session_state.get('dp_tsv_data', ''),
+                row_cnt
+            )
