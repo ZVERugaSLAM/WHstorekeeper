@@ -13,8 +13,10 @@ import os
 import time
 import mimetypes
 import zipfile
+import openpyxl
 from openpyxl.styles import Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.table import Table, TableStyleInfo
 
 try:
     API_KEY = st.secrets["GEMINI_API_KEY"]
@@ -334,9 +336,378 @@ def generate_files_in_memory(data, items_df, remarks_df):
     
     return excel_buffer, word_buffer, po_clean, base_name
 
+
+# --- Tab 3: DP Matrix to Microsoft Lists / Power BI (Pure Python, no Gemini API) ---
+DP_COLS_ORDER = [
+    "PO_Number", "EDRPOU", "ProjectName", "Supplier", "Region",
+    "Location", "Location_UA", "Recipient", "Recipient_UA",
+    "Contact_Name", "Contact_Phone", "Contact_Position", "Contact_Email",
+    "Deadline", "Stage", "WaybillReceived", "ActReceived", "Comment"
+]
+
+OBLAST_MAP = {
+    "cherkasy": "Cherkasy Oblast", "chernihiv": "Chernihiv Oblast",
+    "chernivtsi": "Chernivtsi Oblast", "dnipropetrovsk": "Dnipropetrovsk Oblast",
+    "dnipro": "Dnipropetrovsk Oblast", "kryvyi rih": "Dnipropetrovsk Oblast",
+    "kamianske": "Dnipropetrovsk Oblast", "nikopol": "Dnipropetrovsk Oblast",
+    "pavlohrad": "Dnipropetrovsk Oblast", "samar": "Dnipropetrovsk Oblast",
+    "donetsk": "Donetsk Oblast", "kramatorsk": "Donetsk Oblast",
+    "sloviansk": "Donetsk Oblast", "pokrovsk": "Donetsk Oblast",
+    "ivano-frankivsk": "Ivano-Frankivsk Oblast", "kharkiv": "Kharkiv Oblast",
+    "merefa": "Kharkiv Oblast", "izium": "Kharkiv Oblast", "lozova": "Kharkiv Oblast",
+    "kherson": "Kherson Oblast", "khmelnytskyi": "Khmelnytskyi Oblast",
+    "kirovohrad": "Kirovohrad Oblast", "kropyvnytskyi": "Kirovohrad Oblast",
+    "kyiv": "Kyiv Oblast", "brovary": "Kyiv Oblast", "bila tserkva": "Kyiv Oblast",
+    "luhansk": "Luhansk Oblast", "lviv": "Lviv Oblast",
+    "mykolaiv": "Mykolaiv Oblast", "odesa": "Odesa Oblast", "odessa": "Odesa Oblast",
+    "podilsk": "Odesa Oblast", "izmail": "Odesa Oblast",
+    "poltava": "Poltava Oblast", "kremenchuk": "Poltava Oblast",
+    "rivne": "Rivne Oblast", "sumy": "Sumy Oblast", "romny": "Sumy Oblast",
+    "konotop": "Sumy Oblast", "shostka": "Sumy Oblast", "okhtyrka": "Sumy Oblast",
+    "ternopil": "Ternopil Oblast", "vinnytsia": "Vinnytsia Oblast",
+    "volyn": "Volyn Oblast", "lutsk": "Volyn Oblast",
+    "zakarpattia": "Zakarpattia Oblast", "uzhhorod": "Zakarpattia Oblast",
+    "zaporizhzhia": "Zaporizhzhia Oblast", "zhytomyr": "Zhytomyr Oblast"
+}
+
+def _dp_clean_line(val):
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    return re.sub(r'[\r\n\t]+', ' ', str(val)).strip()
+
+def _dp_split_bilingual(text):
+    text = _dp_clean_line(text)
+    if not text:
+        return "", ""
+    matches = list(re.finditer(r'\s+/\s+', text))
+    if not matches:
+        has_cyr = bool(re.search(r'[А-Яа-яІіЇїЄєҐґ]', text))
+        return ("", text) if has_cyr else (text, "")
+    for m in reversed(matches):
+        left = text[:m.start()].strip()
+        right = text[m.end():].strip()
+        has_cyr_left = bool(re.search(r'[А-Яа-яІіЇїЄєҐґ]', left))
+        has_cyr_right = bool(re.search(r'[А-Яа-яІіЇїЄєҐґ]', right))
+        if not has_cyr_left and has_cyr_right:
+            return left, right
+    m = matches[-1]
+    left = text[:m.start()].strip()
+    right = text[m.end():].strip()
+    has_cyr_right = bool(re.search(r'[А-Яа-яІіЇїЄєҐґ]', right))
+    return left, (right if has_cyr_right else "")
+
+def _dp_normalize_edrpou(val):
+    if val is None or str(val).strip() == "":
+        return "", "Порожній ЄДРПОУ"
+    s = str(val).strip()
+    if re.fullmatch(r'\d+\.0', s):
+        s = s[:-2]
+    digits = re.sub(r'\D', '', s)
+    if not digits:
+        return s, f"Некоректний ЄДРПОУ: {s}"
+    if len(digits) < 8:
+        return digits.zfill(8), None
+    if len(digits) > 8:
+        return digits, f"ЄДРПОУ > 8 цифр: {digits}"
+    return digits, None
+
+def _dp_parse_address(addr_raw):
+    en, ua = _dp_split_bilingual(addr_raw)
+    region = ""
+    m_obl = re.search(r'([A-Za-z\-]+\s+Oblast)', en, re.IGNORECASE)
+    if m_obl:
+        region = m_obl.group(1)
+    else:
+        en_low = en.lower()
+        for k, v in OBLAST_MAP.items():
+            if re.search(r'\b' + re.escape(k) + r'\b', en_low):
+                region = v
+                break
+
+    en_clean = en.split(';')[-1] if ';' in en else en
+    parts = [p.strip() for p in en_clean.split(',')]
+    loc_en_parts = []
+    for i, p in enumerate(parts):
+        if i == 0:
+            continue
+        if re.fullmatch(r'\d{5}', p):
+            continue
+        if p.lower() in ('ukraine', 'україна'):
+            continue
+        if 'oblast' in p.lower():
+            continue
+        if p:
+            loc_en_parts.append(p)
+    loc_en = ", ".join(loc_en_parts)
+
+    loc_ua = ""
+    if ua:
+        ua_parts = []
+        m_city = re.search(r'(?:м\.|смт\.?|с\.)\s*[А-ЯІЇЄҐа-яіїєґ\'\-ʼ]+(?:\s+[А-ЯІЇЄҐ][а-яіїєґ\'\-ʼ]+)?', ua)
+        if m_city:
+            ua_parts.append(m_city.group(0).strip())
+        m_raion = re.search(r'[А-ЯІЇЄҐ][а-яіїєґ\'\-ʼ]+\s+(?:р-н|район)', ua)
+        if m_raion:
+            ua_parts.append(m_raion.group(0).strip())
+        loc_ua = ", ".join(ua_parts)
+    return region, loc_en, loc_ua
+
+def _dp_parse_contact(contact_raw):
+    contact_str = _dp_clean_line(contact_raw)
+    en, ua = _dp_split_bilingual(contact_str)
+    m_email = re.search(r'[\w\.\-\+]+@[\w\.\-]+\.\w+', contact_str)
+    email = m_email.group(0) if m_email else ""
+
+    source_text = ua if ua else en
+    if email:
+        source_text = source_text.replace(email, '').strip(' ,;')
+
+    m_phone = re.search(r'(\+?38\s?0[\d\s\-\(\)]{7,16}|\b0\d{2}[\d\s\-]{7,10})', source_text)
+    phone_raw = m_phone.group(0).strip() if m_phone else ""
+    digits = re.sub(r'\D', '', phone_raw)
+    phone_warn = None
+    if digits:
+        if len(digits) == 12 and digits.startswith('380'):
+            phone = f"+{digits[:3]} {digits[3:5]} {digits[5:8]} {digits[8:10]} {digits[10:12]}"
+        elif len(digits) == 10 and digits.startswith('0'):
+            digits = '38' + digits
+            phone = f"+{digits[:3]} {digits[3:5]} {digits[5:8]} {digits[8:10]} {digits[10:12]}"
+        else:
+            phone = phone_raw
+            phone_warn = f"Нестандартний телефон ({len(digits)} цифр): {phone_raw}"
+    else:
+        phone = ""
+        phone_warn = "Відсутній номер телефону"
+
+    if phone_raw:
+        source_text = source_text.replace(phone_raw, '').strip(' ,;')
+
+    if ',' in source_text:
+        name_ua, pos_ua = source_text.split(',', 1)
+        name_ua = name_ua.strip(' ,;')
+        pos_ua = pos_ua.strip(' ,;')
+    else:
+        words = source_text.split()
+        if len(words) > 3:
+            name_ua = " ".join(words[:3])
+            pos_ua = " ".join(words[3:])
+        else:
+            name_ua = source_text
+            pos_ua = ""
+    return name_ua, pos_ua, phone, email, phone_warn
+
+def extract_project_from_dp_filename(filename):
+    m = re.search(r'(?:20\d{2}[_\-\s]+)?DP[_\-\s]+([A-Za-z0-9\-]+)', filename, re.IGNORECASE)
+    return m.group(1).upper() if m else ""
+
+def parse_dp_matrix_excel(file_bytes, sheet_name, project_name, supplier, deadline_date, stage):
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    ws = wb[sheet_name]
+
+    row_rec, row_edrpou, row_addr, row_cont, row_hdr = None, None, None, None, None
+    label_col = None
+    po_col = 1
+
+    max_scan_r = min(ws.max_row, 20)
+    max_scan_c = min(ws.max_column, 15)
+    for r in range(1, max_scan_r + 1):
+        for c in range(1, max_scan_c + 1):
+            val = str(ws.cell(r, c).value or "").strip().lower()
+            if not val:
+                continue
+            if ("official legal name" in val or "назва отримувача" in val) and row_rec is None:
+                row_rec = r
+                label_col = c
+            elif ("edrpou" in val or "єдрпоу" in val) and row_edrpou is None:
+                row_edrpou = r
+            elif ("address" in val or "адреса" in val) and row_addr is None:
+                row_addr = r
+            elif ("contact person" in val or "контактна особа" in val) and row_cont is None:
+                row_cont = r
+            elif ("who po" in val or "po#" in val) and row_hdr is None:
+                row_hdr = r
+                po_col = c
+
+    row_rec = row_rec or 1
+    row_edrpou = row_edrpou or 2
+    row_addr = row_addr or 3
+    row_cont = row_cont or 4
+    row_hdr = row_hdr or 5
+    start_col = (label_col + 1) if label_col else 8
+
+    rows = []
+    warnings = []
+    skipped_zero = []
+
+    for c in range(start_col, ws.max_column + 1):
+        col_letter = get_column_letter(c)
+        raw_name = ws.cell(row_rec, c).value
+        if raw_name is None or str(raw_name).strip() == "":
+            continue
+
+        total_qty = 0.0
+        po_set = []
+        for r in range(row_hdr + 1, ws.max_row + 1):
+            q_val = ws.cell(r, c).value
+            qty = 0.0
+            if isinstance(q_val, (int, float)):
+                qty = float(q_val)
+            elif isinstance(q_val, str) and q_val.strip():
+                try:
+                    qty = float(q_val.replace(',', '.').strip())
+                except ValueError:
+                    qty = 0.0
+            if qty > 0:
+                total_qty += qty
+                po_val = _dp_clean_line(ws.cell(r, po_col).value)
+                if po_val and po_val not in po_set:
+                    po_set.append(po_val)
+
+        rec_en, rec_ua = _dp_split_bilingual(raw_name)
+        label_short = rec_ua or rec_en or f"Стовпець {col_letter}"
+
+        if total_qty <= 0:
+            skipped_zero.append(f"{col_letter}: {label_short}")
+            continue
+
+        edrpou, edrpou_warn = _dp_normalize_edrpou(ws.cell(row_edrpou, c).value)
+        region, loc_en, loc_ua = _dp_parse_address(ws.cell(row_addr, c).value)
+        cname, cpos, cphone, cemail, phone_warn = _dp_parse_contact(ws.cell(row_cont, c).value)
+
+        row_warns = []
+        if edrpou_warn:
+            row_warns.append(edrpou_warn)
+        if not region:
+            row_warns.append("Не визначено Region")
+        if not loc_en:
+            row_warns.append("Не визначено Location (EN)")
+        if not loc_ua:
+            row_warns.append("Не визначено Location_UA")
+        if not rec_ua:
+            row_warns.append("Відсутня українська назва (Recipient_UA)")
+        if phone_warn:
+            row_warns.append(phone_warn)
+
+        if row_warns:
+            warnings.append(f"Стовпець {col_letter} ({label_short}): " + "; ".join(row_warns))
+
+        rows.append({
+            "PO_Number": ", ".join(po_set),
+            "EDRPOU": edrpou,
+            "ProjectName": _dp_clean_line(project_name),
+            "Supplier": _dp_clean_line(supplier),
+            "Region": region,
+            "Location": loc_en,
+            "Location_UA": loc_ua,
+            "Recipient": rec_en,
+            "Recipient_UA": rec_ua,
+            "Contact_Name": cname,
+            "Contact_Phone": cphone,
+            "Contact_Position": cpos,
+            "Contact_Email": cemail,
+            "Deadline": deadline_date,
+            "Stage": _dp_clean_line(stage),
+            "WaybillReceived": "No",
+            "ActReceived": "No",
+            "Comment": ""
+        })
+
+    return pd.DataFrame(rows, columns=DP_COLS_ORDER), warnings, skipped_zero
+
+def _dp_to_date(val):
+    if isinstance(val, datetime.datetime):
+        return val.date()
+    if isinstance(val, datetime.date):
+        return val
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y"):
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+def generate_dp_excel_in_memory(df_final):
+    excel_buffer = io.BytesIO()
+    df_export = df_final.reindex(columns=DP_COLS_ORDER).copy()
+    for col in DP_COLS_ORDER:
+        if col == "Deadline":
+            df_export[col] = df_export[col].apply(lambda v: _dp_to_date(v) if _dp_to_date(v) is not None else "")
+        else:
+            df_export[col] = df_export[col].apply(_dp_clean_line)
+
+    with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
+        df_export.to_excel(writer, index=False, sheet_name='Lists_Import')
+        ws = writer.sheets['Lists_Import']
+
+        header_fill = PatternFill(start_color='92D050', end_color='92D050', fill_type='solid')
+        thin_border = Border(
+            left=Side(style='thin'), right=Side(style='thin'),
+            top=Side(style='thin'), bottom=Side(style='thin')
+        )
+
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+            cell.border = thin_border
+
+        left_cols = {"Recipient", "Recipient_UA", "Contact_Name", "Contact_Position", "Comment", "Location", "Location_UA"}
+        text_force_cols = {"EDRPOU", "Contact_Phone", "PO_Number"}
+
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+            for cell in row:
+                cell.border = thin_border
+                col_name = df_export.columns[cell.column - 1]
+                if col_name in text_force_cols:
+                    cell.number_format = '@'
+                elif col_name == "Deadline":
+                    cell.number_format = 'dd.mm.yyyy'
+                if col_name in left_cols:
+                    cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
+                else:
+                    cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=False)
+
+        for i, col in enumerate(df_export.columns):
+            col_letter = get_column_letter(i + 1)
+            col_len = max([len(str(x)) for x in df_export[col].values] + [len(str(col))])
+            ws.column_dimensions[col_letter].width = min(col_len + 3, 50)
+
+        if ws.max_row >= 2:
+            end_col = get_column_letter(ws.max_column)
+            table_ref = f"A1:{end_col}{ws.max_row}"
+            tab = Table(displayName="DP_Import_Table", ref=table_ref)
+            tab.tableStyleInfo = TableStyleInfo(
+                name="TableStyleLight1",
+                showFirstColumn=False,
+                showLastColumn=False,
+                showRowStripes=False,
+                showColumnStripes=False
+            )
+            ws.add_table(tab)
+
+    excel_buffer.seek(0)
+    return excel_buffer
+
+def generate_dp_tsv(df_final, date_fmt="%m/%d/%Y"):
+    df_export = df_final.reindex(columns=DP_COLS_ORDER).copy()
+    lines = []
+    for _, row in df_export.iterrows():
+        cells = []
+        for col in DP_COLS_ORDER:
+            val = row[col]
+            if col == "Deadline":
+                dt = _dp_to_date(val)
+                cells.append(dt.strftime(date_fmt) if dt else _dp_clean_line(val))
+            else:
+                cells.append(_dp_clean_line(val))
+        lines.append("\t".join(cells))
+    return "\n".join(lines)
+
 st.title("📦 WHO Warehouse Automation")
 
-tab1, tab2 = st.tabs(["📄 WRR Generator", "📋 Packing List OCR"])
+tab1, tab2, tab3 = st.tabs(["📄 WRR Generator", "📋 Packing List OCR", "📊 DP to Lists / Power BI"])
 
 with tab1:
     st.markdown("### 1. Upload WRR Document")
@@ -596,3 +967,109 @@ with tab2:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
+
+with tab3:
+    st.markdown("### 1. Upload Distribution Plan (Matrix Excel)")
+    uploaded_dp_file = st.file_uploader("Upload DP file (.xlsx)", type=['xlsx'], key="dp_uploader")
+
+    if uploaded_dp_file is not None:
+        dp_file_bytes = uploaded_dp_file.getvalue()
+        try:
+            dp_wb_meta = openpyxl.load_workbook(io.BytesIO(dp_file_bytes), read_only=True)
+            dp_sheets = dp_wb_meta.sheetnames
+            dp_wb_meta.close()
+        except Exception as e:
+            st.error(f"Помилка читання Excel: {e}")
+            dp_sheets = []
+
+        if dp_sheets:
+            default_sheet_idx = dp_sheets.index("all") if "all" in dp_sheets else 0
+            auto_project = extract_project_from_dp_filename(uploaded_dp_file.name)
+
+            with st.expander("⚙️ Import Parameters", expanded=True):
+                with st.form("dp_params_form"):
+                    dp_c1, dp_c2 = st.columns(2)
+                    with dp_c1:
+                        dp_sheet = st.selectbox("Sheet", options=dp_sheets, index=default_sheet_idx)
+                        dp_project = st.text_input("ProjectName", value=auto_project)
+                        dp_supplier = st.text_input("Supplier", value="WHO")
+                    with dp_c2:
+                        dp_deadline = st.date_input("Deadline", value=datetime.date(datetime.date.today().year, 12, 31))
+                        dp_stage = st.text_input("Initial Stage (exact SharePoint Choice)", value="1. Pending Dispatch")
+
+                    parse_dp_submitted = st.form_submit_button("🔄 Parse Matrix to Flat Table", use_container_width=True)
+
+            if parse_dp_submitted:
+                for key in ['dp_parsed_df', 'dp_warnings', 'dp_skipped_zero', 'dp_ready', 'dp_excel_data', 'dp_tsv_data', 'dp_filename']:
+                    if key in st.session_state:
+                        del st.session_state[key]
+                try:
+                    df_dp, dp_warns, dp_skipped = parse_dp_matrix_excel(
+                        dp_file_bytes, dp_sheet, dp_project, dp_supplier, dp_deadline, dp_stage
+                    )
+                    st.session_state['dp_parsed_df'] = df_dp
+                    st.session_state['dp_warnings'] = dp_warns
+                    st.session_state['dp_skipped_zero'] = dp_skipped
+                    base_dp_name = os.path.splitext(uploaded_dp_file.name)[0]
+                    st.session_state['dp_filename'] = f"Lists_Import_{base_dp_name}.xlsx"
+                except Exception as e:
+                    st.error(f"DP Parsing Error: {e}")
+
+    if 'dp_parsed_df' in st.session_state and not st.session_state['dp_parsed_df'].empty:
+        st.markdown("### 2. Audit & Edit Before Import")
+        st.info(f"Розпізнано отримувачів: {len(st.session_state['dp_parsed_df'])}. Ви можете відредагувати клітинки або видалити зайві рядки (напр., уже імпортовані) перед генерацією.")
+
+        if st.session_state.get('dp_skipped_zero'):
+            st.info("Пропущено колонки з нульовою кількістю товару: " + ", ".join(st.session_state['dp_skipped_zero']))
+
+        if st.session_state.get('dp_warnings'):
+            with st.expander(f"⚠️ Попередження аудиту даних ({len(st.session_state['dp_warnings'])})", expanded=True):
+                for w in st.session_state['dp_warnings']:
+                    st.warning(w)
+
+        with st.form("dp_edit_form"):
+            edited_dp_df = st.data_editor(
+                st.session_state['dp_parsed_df'],
+                num_rows="dynamic",
+                use_container_width=True,
+                column_config={
+                    "Deadline": st.column_config.DateColumn("Deadline", format="DD.MM.YYYY"),
+                    "WaybillReceived": st.column_config.SelectboxColumn("WaybillReceived", options=["No", "Yes"]),
+                    "ActReceived": st.column_config.SelectboxColumn("ActReceived", options=["No", "Yes"]),
+                }
+            )
+            tsv_date_option = st.selectbox(
+                "Date format for Grid View copy (TSV)",
+                options=["MM/DD/YYYY (SharePoint US)", "DD.MM.YYYY (SharePoint UA)", "YYYY-MM-DD (ISO)"],
+                index=0
+            )
+            export_dp_submitted = st.form_submit_button("✅ Prepare Excel & Grid View Copy", use_container_width=True)
+
+        if export_dp_submitted:
+            fmt_map = {
+                "MM/DD/YYYY (SharePoint US)": "%m/%d/%Y",
+                "DD.MM.YYYY (SharePoint UA)": "%d.%m.%Y",
+                "YYYY-MM-DD (ISO)": "%Y-%m-%d"
+            }
+            clean_df = edited_dp_df.dropna(how="all").reset_index(drop=True)
+            excel_buf = generate_dp_excel_in_memory(clean_df)
+            tsv_str = generate_dp_tsv(clean_df, date_fmt=fmt_map[tsv_date_option])
+
+            st.session_state['dp_parsed_df'] = clean_df
+            st.session_state['dp_excel_data'] = excel_buf.getvalue()
+            st.session_state['dp_tsv_data'] = tsv_str
+            st.session_state['dp_ready'] = True
+
+    if st.session_state.get('dp_ready'):
+        st.success(f"Готово до імпорту! Рядків: {len(st.session_state['dp_parsed_df'])}.")
+        st.markdown("### 3. Export to Microsoft Lists")
+        st.download_button(
+            label="📊 Download Excel for Lists / Power Automate (.xlsx)",
+            data=st.session_state['dp_excel_data'],
+            file_name=st.session_state.get('dp_filename', 'Lists_Import.xlsx'),
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+        with st.expander("📋 Copy for Microsoft Lists Grid View (Подання «Імпорт»)", expanded=True):
+            st.caption("Порядок колонок відповідає поданню «Імпорт» (без заголовків). Натисніть іконку копіювання у правому верхньому куті блоку → у Microsoft Lists відкрийте подання «Імпорт» → «Редагувати в поданні сітки» → клікніть у порожню клітинку PO_Number → Ctrl+V.")
+            st.code(st.session_state['dp_tsv_data'], language=None)
