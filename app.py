@@ -1,7 +1,6 @@
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
-import csv
 import html
 from docx import Document
 from docx.shared import Pt
@@ -63,7 +62,8 @@ BASE_REQUESTERS = [
     "Vladyslav PASTUSHENKO",
     "Volodymyr GOLYK",
     "Yevgenii GRECHUKHA",
-    "Yurii ZHYHARIEV"
+    "Yurii ZHYHARIEV",
+    "YUSHCHUK, Alla"
 ]
 
 if 'requesters_list' not in st.session_state:
@@ -342,7 +342,7 @@ def generate_files_in_memory(data, items_df, remarks_df):
 
 # --- Tab 3: DP Matrix to Microsoft Lists / Power BI (Pure Python, no Gemini API) ---
 DP_COLS_ORDER = [
-    "PO_Number", "EDRPOU", "ProjectName", "Supplier", "Region",
+    "PO_Number", "Order_Request", "Requestor", "EDRPOU", "ProjectName", "Supplier", "Region",
     "Location", "Location_UA", "Recipient", "Recipient_UA",
     "Contact_Name", "Contact_Phone", "Contact_Position", "Contact_Email",
     "Deadline", "Stage", "WaybillReceived", "ActReceived", "Comment"
@@ -503,7 +503,7 @@ def extract_project_from_dp_filename(filename):
     m = re.search(r'(?:20\d{2}[_\-\s]+)?DP[_\-\s]+([A-Za-z0-9\-]+)', filename, re.IGNORECASE)
     return m.group(1).upper() if m else ""
 
-def parse_dp_matrix_excel(file_bytes, sheet_name, project_name, supplier, deadline_date, stage):
+def parse_dp_matrix_excel(file_bytes, sheet_name, order_request, requestor, project_name, supplier, deadline_date, stage):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     ws = wb[sheet_name]
 
@@ -596,6 +596,8 @@ def parse_dp_matrix_excel(file_bytes, sheet_name, project_name, supplier, deadli
 
         rows.append({
             "PO_Number": ", ".join(po_set),
+            "Order_Request": _dp_clean_line(order_request),
+            "Requestor": _dp_clean_line(requestor),
             "EDRPOU": edrpou,
             "ProjectName": _dp_clean_line(project_name),
             "Supplier": _dp_clean_line(supplier),
@@ -657,7 +659,7 @@ def generate_dp_excel_in_memory(df_final, excel_date_fmt="mm/dd/yyyy"):
             cell.border = thin_border
 
         left_cols = {"Recipient", "Recipient_UA", "Contact_Name", "Contact_Position", "Comment", "Location", "Location_UA"}
-        text_force_cols = {"EDRPOU", "Contact_Phone", "PO_Number"}
+        text_force_cols = {"EDRPOU", "Contact_Phone", "PO_Number", "Order_Request"}
 
         for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
             for cell in row:
@@ -709,14 +711,11 @@ def _dp_extract_formatted_rows(df_final, date_fmt="%m/%d/%Y"):
     return formatted_rows
 
 def generate_dp_tsv(df_final, date_fmt="%m/%d/%Y"):
-    buf = io.StringIO()
-    writer = csv.writer(buf, delimiter='\t', quotechar='"', quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
-    for cells in _dp_extract_formatted_rows(df_final, date_fmt=date_fmt):
-        writer.writerow(cells)
-    return buf.getvalue().rstrip('\n')
+    lines = ["\t".join(cells) for cells in _dp_extract_formatted_rows(df_final, date_fmt=date_fmt)]
+    return "\n".join(lines)
 
 def generate_dp_html_table(df_final, date_fmt="%m/%d/%Y"):
-    text_force_cols = {"EDRPOU", "Contact_Phone", "PO_Number"}
+    text_force_cols = {"EDRPOU", "Contact_Phone", "PO_Number", "Order_Request"}
     tr_list = []
     for cells in _dp_extract_formatted_rows(df_final, date_fmt=date_fmt):
         td_list = []
@@ -793,7 +792,7 @@ def render_dp_copy_table_button(html_table, tsv_text, row_count):
             statusEl.textContent = "Копіювання...";
             if (copyViaExecCommand()) {{
                 statusEl.style.color = "#4caf50";
-                statusEl.textContent = "✅ Скопійовано {row_count} рядків (HTML-таблиця + TSV). У Lists (Імпорт → Сітка) клікніть по EDRPOU → стрілка ← → Ctrl+V.";
+                statusEl.textContent = "✅ Скопійовано {row_count} рядків (HTML-таблиця + TSV). У Lists (Імпорт → Сітка) клікніть по Order_Request → стрілка ← → Ctrl+V.";
                 return;
             }}
             try {{
@@ -804,7 +803,7 @@ def render_dp_copy_table_button(html_table, tsv_text, row_count):
                     }});
                     await navigator.clipboard.write([item]);
                     statusEl.style.color = "#4caf50";
-                    statusEl.textContent = "✅ Скопійовано {row_count} рядків через Clipboard API. У Lists клікніть по EDRPOU → стрілка ← → Ctrl+V.";
+                    statusEl.textContent = "✅ Скопійовано {row_count} рядків через Clipboard API. У Lists клікніть по Order_Request → стрілка ← → Ctrl+V.";
                     return;
                 }}
             }} catch (err) {{
@@ -1105,21 +1104,36 @@ with tab3:
                     dp_c1, dp_c2 = st.columns(2)
                     with dp_c1:
                         dp_sheet = st.selectbox("Sheet", options=dp_sheets, index=default_sheet_idx)
+                        dp_or = st.text_input("Order Request (OR)", value="", placeholder="напр. 26UKR092")
                         dp_project = st.text_input("ProjectName", value=auto_project)
                         dp_supplier = st.text_input("Supplier", value="WHO")
                     with dp_c2:
+                        dp_req_choice = st.selectbox(
+                            "Requestor",
+                            options=st.session_state['requesters_list'],
+                            key="dp_req_select"
+                        )
+                        dp_req_manual = st.text_input(
+                            "...or type NEW Requestor (will be saved for this session):",
+                            key="dp_req_manual"
+                        )
                         dp_deadline = st.date_input("Deadline", value=datetime.date(datetime.date.today().year, 12, 31))
                         dp_stage = st.text_input("Initial Stage (exact SharePoint Choice)", value="1. Pending Dispatch")
 
                     parse_dp_submitted = st.form_submit_button("🔄 Parse Matrix to Flat Table", use_container_width=True)
 
             if parse_dp_submitted:
+                dp_final_req = dp_req_manual.strip() if dp_req_manual.strip() else dp_req_choice
+                if dp_final_req and dp_final_req not in st.session_state['requesters_list']:
+                    st.session_state['requesters_list'].append(dp_final_req)
+                    st.session_state['requesters_list'].sort()
+
                 for key in ['dp_parsed_df', 'dp_warnings', 'dp_skipped_zero', 'dp_ready', 'dp_excel_data', 'dp_tsv_data', 'dp_html_data', 'dp_filename']:
                     if key in st.session_state:
                         del st.session_state[key]
                 try:
                     df_dp, dp_warns, dp_skipped = parse_dp_matrix_excel(
-                        dp_file_bytes, dp_sheet, dp_project, dp_supplier, dp_deadline, dp_stage
+                        dp_file_bytes, dp_sheet, dp_or, dp_final_req, dp_project, dp_supplier, dp_deadline, dp_stage
                     )
                     st.session_state['dp_parsed_df'] = df_dp
                     st.session_state['dp_warnings'] = dp_warns
@@ -1189,7 +1203,7 @@ with tab3:
             use_container_width=True
         )
         with st.expander("📋 Copy as Table for Microsoft Lists Grid View (Подання «Імпорт»)", expanded=True):
-            st.caption("Копіює дані як HTML-таблицю (як у Excel) + екранований TSV. У Microsoft Lists: подання «Імпорт» → «Редагувати в поданні сітки» → клікніть по клітинці EDRPOU → натисніть стрілку ← (щоб виділити PO_Number без входу в текст) → Ctrl+V.")
+            st.caption("Копіює дані як HTML-таблицю (як у Excel) + чистий TSV без авто-екранування лапок. У Microsoft Lists: подання «Імпорт» → «Редагувати в поданні сітки» → клікніть по клітинці Order_Request → натисніть стрілку ← (щоб виділити PO_Number без входу в текст) → Ctrl+V.")
             render_dp_copy_table_button(
                 st.session_state.get('dp_html_data', ''),
                 st.session_state.get('dp_tsv_data', ''),
